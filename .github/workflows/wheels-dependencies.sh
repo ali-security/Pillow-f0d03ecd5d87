@@ -6,6 +6,17 @@ if [ -z "$IS_MACOS" ]; then
     export MB_ML_VER=${AUDITWHEEL_POLICY:9}
 fi
 export PLAT=$CIBW_ARCHS
+# Seal: the manylinux2014 images pinned by cibuildwheel 2.17.0 are CentOS 7,
+# whose mirror.centos.org repos are gone (EOL 2024-06-30). Point yum at the
+# CentOS 7.9.2009 vault so the yum calls below and in wheels-test.sh resolve.
+if [ -f /etc/centos-release ] && grep -q 'release 7' /etc/centos-release; then
+    sed -i -e 's/^mirrorlist=/#mirrorlist=/' \
+        -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|' \
+        -e 's|\$releasever|7.9.2009|g' /etc/yum.repos.d/*.repo
+    # The SCLo repos (devtoolset, already installed) have no vault path for
+    # every arch; let yum skip any repo it cannot reach.
+    sed -i '/^\[.*\]$/a skip_if_unavailable=1' /etc/yum.repos.d/*.repo
+fi
 source wheels/multibuild/common_utils.sh
 source wheels/multibuild/library_builders.sh
 if [ -z "$IS_MACOS" ]; then
@@ -83,7 +94,10 @@ function build {
     fi
     build_simple libxcb $LIBXCB_VERSION https://www.x.org/releases/individual/lib
 
-    build_libjpeg_turbo
+    # Seal: pin libjpeg-turbo's CMake BUILD date to the 10.3.0 release day
+    # (2024-04-01), as in the PyPI wheels' "build 20240401" string; the
+    # vendored library's hash-suffixed file name depends on its bytes.
+    SOURCE_DATE_EPOCH=1711929600 build_libjpeg_turbo
     build_tiff
     build_libpng
     build_lcms2
@@ -122,8 +136,13 @@ function build {
 
 # Any stuff that you need to do before you start building the wheels
 # Runs in the root directory of this repository.
-curl -fsSL -o pillow-depends-main.zip https://github.com/python-pillow/pillow-depends/archive/main.zip
+# Seal: pillow-depends main has since dropped the archives 10.3.0 builds
+# (and SourceForge no longer serves libjpeg-turbo 3.0.2); use the
+# pillow-depends commit current at the 10.3.0 release (2024-03-29).
+PILLOW_DEPENDS_COMMIT=ea317c861486e162f9ca95683cc3ea9827e745f0
+curl -fsSL --retry 5 -o pillow-depends-main.zip https://github.com/python-pillow/pillow-depends/archive/$PILLOW_DEPENDS_COMMIT.zip
 untar pillow-depends-main.zip
+mv pillow-depends-$PILLOW_DEPENDS_COMMIT pillow-depends-main
 
 if [[ -n "$IS_MACOS" ]]; then
   # libtiff and libxcb cause a conflict with building libtiff and libxcb
@@ -133,12 +152,24 @@ if [[ -n "$IS_MACOS" ]]; then
   # remove jpeg-turbo to avoid inclusion on arm64
   # remove webp and zstd to avoid inclusion on x86_64
   # curl from brew requires zstd, use system curl
-  brew remove --ignore-dependencies libpng libtiff libxcb libxau libxdmcp curl cairo lcms2 zstd
+  # Seal: `brew remove` fails (under set -e) on a formula that is not
+  # installed, and current macOS runner images no longer ship all of these;
+  # remove each one that is present.
+  function brew_remove_installed {
+    for formula in "$@"; do
+      if brew list --formula "$formula" > /dev/null 2>&1; then
+        brew remove --ignore-dependencies "$formula"
+      fi
+    done
+  }
+  brew_remove_installed libpng libtiff libxcb libxau libxdmcp curl cairo lcms2 zstd
   if [[ "$CIBW_ARCHS" == "arm64" ]]; then
-    brew remove --ignore-dependencies jpeg-turbo
+    brew_remove_installed jpeg-turbo
   else
-    brew remove --ignore-dependencies webp
+    brew_remove_installed webp
   fi
+  # Seal: forget the removed brew curl's cached path; use the system curl.
+  hash -r
 
   brew install pkg-config
 fi

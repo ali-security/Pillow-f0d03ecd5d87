@@ -1,24 +1,6 @@
 name: Wheels
 
 on:
-  push:
-    paths:
-      - ".ci/requirements-cibw.txt"
-      - ".github/workflows/wheel*"
-      - "setup.py"
-      - "wheels/*"
-      - "winbuild/build_prepare.py"
-      - "winbuild/fribidi.cmake"
-    tags:
-      - "*"
-  pull_request:
-    paths:
-      - ".ci/requirements-cibw.txt"
-      - ".github/workflows/wheel*"
-      - "setup.py"
-      - "wheels/*"
-      - "winbuild/build_prepare.py"
-      - "winbuild/fribidi.cmake"
   workflow_dispatch:
 
 permissions:
@@ -30,11 +12,24 @@ concurrency:
 
 env:
   FORCE_COLOR: 1
+  # Seal: PyPI time machine at the 10.3.0 release date, so cibuildwheel, the
+  # isolated build env (setuptools/wheel) and the test extras resolve as in 2024.
+  PIP_INDEX_URL: https://:2024-04-01T12:17:01.553945Z@time-machines-pypi.sealsecurity.io/
+  # Seal: runner images now ship CMake 4, which rejects the 2024 dependency
+  # sources' cmake_minimum_required(<3.5) (libjpeg-turbo 3.0.2, ...).
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  # Seal: Homebrew no longer ships Intel bottles, so the macOS x86_64 legs'
+  # `brew install cmake`/`pkg-config` would upgrade the runner's formulae by
+  # compiling them from source (cmake alone took 35 min); keep the installed ones.
+  HOMEBREW_NO_INSTALL_UPGRADE: 1
+  HOMEBREW_NO_AUTO_UPDATE: 1
 
 jobs:
   build-1-QEMU-emulated-wheels:
     name: aarch64 ${{ matrix.python-version }} ${{ matrix.spec }}
-    runs-on: ubuntu-latest
+    # Seal: native arm64 runner instead of QEMU emulation (same images/wheels).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -61,11 +56,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
-
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+          python-version: "3.12"
 
       - name: Install cibuildwheel
         run: |
@@ -83,6 +74,7 @@ jobs:
           # Extra options for manylinux.
           CIBW_MANYLINUX_AARCH64_IMAGE: ${{ matrix.spec }}
           CIBW_MANYLINUX_PYPY_AARCH64_IMAGE: ${{ matrix.spec }}
+          CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL
 
       - uses: actions/upload-artifact@v4
         with:
@@ -92,21 +84,57 @@ jobs:
   build-2-native-wheels:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
+        # Seal: upstream's legs split into smaller CIBW_BUILD groups (same
+        # wheels, same build/test commands) so each job fits the build budget;
+        # retired runner labels replaced (macos-14 -> macos-latest arm64, the
+        # x86_64 leg -> native Intel macos-15-intel).
         include:
-          - name: "macOS x86_64"
-            os: macos-latest
+          - name: "macOS x86_64 cp38-cp310"
+            os: macos-15-intel
             cibw_arch: x86_64
+            build: "cp38-* cp39-* cp310-*"
+            group: "-cp38-cp310"
             macosx_deployment_target: "10.10"
-          - name: "macOS arm64"
-            os: macos-14
+          # Intel macOS has no Homebrew bottles any more (the test step's
+          # `brew install fribidi` compiles), so its PyPy wheels get their own leg.
+          - name: "macOS x86_64 cp311-cp312"
+            os: macos-15-intel
+            cibw_arch: x86_64
+            build: "cp311-* cp312-*"
+            group: "-cp311-cp312"
+            macosx_deployment_target: "10.10"
+          - name: "macOS x86_64 PyPy"
+            os: macos-15-intel
+            cibw_arch: x86_64
+            build: "pp*"
+            group: "-pp"
+            macosx_deployment_target: "10.10"
+          - name: "macOS arm64 cp38-cp310"
+            os: macos-latest
             cibw_arch: arm64
+            build: "cp38-* cp39-* cp310-*"
+            group: "-cp38-cp310"
             macosx_deployment_target: "11.0"
-          - name: "manylinux2014 and musllinux x86_64"
+          - name: "macOS arm64 cp311-cp312 PyPy"
+            os: macos-latest
+            cibw_arch: arm64
+            build: "cp311-* cp312-* pp*"
+            group: "-cp311-cp312-pp"
+            macosx_deployment_target: "11.0"
+          - name: "manylinux2014 x86_64"
             os: ubuntu-latest
             cibw_arch: x86_64
+            build: "*manylinux*"
+            group: "-manylinux2014"
+          - name: "musllinux x86_64"
+            os: ubuntu-latest
+            cibw_arch: x86_64
+            build: "*musllinux*"
+            group: "-musllinux"
           - name: "manylinux_2_28 x86_64"
             os: ubuntu-latest
             cibw_arch: x86_64
@@ -119,7 +147,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Install cibuildwheel
         run: |
@@ -135,22 +163,33 @@ jobs:
           CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.manylinux }}
           CIBW_SKIP: pp38-*
           CIBW_TEST_SKIP: cp38-macosx_arm64
+          CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.os }}-${{ matrix.cibw_arch }}${{ matrix.manylinux && format('-{0}', matrix.manylinux) }}
+          name: dist-${{ matrix.os }}-${{ matrix.cibw_arch }}${{ matrix.manylinux && format('-{0}', matrix.manylinux) }}${{ matrix.group }}
           path: ./wheelhouse/*.whl
 
   windows:
-    name: Windows ${{ matrix.cibw_arch }}
-    runs-on: windows-latest
+    name: Windows ${{ matrix.cibw_arch }}${{ matrix.group }}
+    # Seal: windows-latest is now Windows Server 2025 + VS2026; the test command's
+    # servercore:ltsc2022 container needs a matching Windows Server 2022 host.
+    runs-on: windows-2022
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
+        # Seal: AMD64 split into two CIBW_BUILD groups (same wheels and
+        # commands) so each job fits the build budget.
         include:
           - cibw_arch: x86
           - cibw_arch: AMD64
+            build: "cp38-* cp39-* cp310-*"
+            group: " cp38-cp310"
+          - cibw_arch: AMD64
+            build: "cp311-* cp312-* pp*"
+            group: " cp311-cp312 PyPy"
           - cibw_arch: ARM64
     steps:
       - uses: actions/checkout@v4
@@ -161,9 +200,19 @@ jobs:
           repository: python-pillow/test-images
           path: Tests\test-images
 
+      # Seal: as test-windows.yml does, provide the dependency archives from
+      # pillow-depends -- pinned to the commit current at the 10.3.0 release,
+      # since main has dropped them and SourceForge no longer serves some.
+      - name: Checkout cached dependencies
+        uses: actions/checkout@v4
+        with:
+          repository: python-pillow/pillow-depends
+          ref: ea317c861486e162f9ca95683cc3ea9827e745f0
+          path: winbuild\depends
+
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Install cibuildwheel
         run: |
@@ -178,6 +227,37 @@ jobs:
           xcopy /S /Y Tests\test-images\* Tests\images
 
           & python.exe winbuild\build_prepare.py -v --no-imagequant --architecture=${{ matrix.cibw_arch }}
+          # Seal: build with the MSVC v14.29 toolset (VS2019 16.11, installed on
+          # windows-2022): vcvarsall for cl/link and the CMake deps, v142 for
+          # the MSBuild deps (lcms2, freetype; /GL objects must match the
+          # linker). The runner's default v14.44 (VS 17.14) miscompiles 10.3.0's
+          # core (test_image_getbbox fails in the wheel tests); the release was
+          # built with VS 17.9, which the runner no longer has. ARM64 keeps the
+          # default: v14.29 cannot compile against the runner's Windows SDK
+          # 10.0.26100 for ARM64, and upstream runs no ARM64 wheel tests.
+          if ("${{ matrix.cibw_arch }}" -ne "ARM64") {
+            (Get-Content winbuild\build\build_env.cmd) -replace '(vcvarsall\.bat" \w+)$', '$1 -vcvars_ver=14.29' | Set-Content winbuild\build\build_env.cmd
+            Get-ChildItem winbuild\build\build_dep_*.cmd | ForEach-Object { (Get-Content $_) -replace '/p:Platform=', '/p:PlatformToolset=v142 /p:Platform=' | Set-Content $_ }
+            Get-Content winbuild\build\build_env.cmd
+          }
+        shell: pwsh
+
+      # Seal: the x86/AMD64 test command runs inside a Windows container; make
+      # sure the Docker daemon is up and the image is present first.
+      - name: Start Docker daemon
+        if: matrix.cibw_arch != 'ARM64'
+        run: |
+          Set-Service -Name docker -StartupType Automatic
+          Start-Service docker
+          for ($i = 0; $i -lt 30; $i++) {
+            docker info *> $null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 10
+          }
+          docker version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker pull mcr.microsoft.com/windows/servercore:ltsc2022
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         shell: pwsh
 
       - name: Build wheels
@@ -202,6 +282,7 @@ jobs:
           %pythonLocation%\python.exe -m cibuildwheel . --output-dir wheelhouse
         env:
           CIBW_ARCHS: ${{ matrix.cibw_arch }}
+          CIBW_BUILD: ${{ matrix.build }}
           CIBW_BEFORE_ALL: "{package}\\winbuild\\build\\build_dep_all.cmd"
           CIBW_CACHE_PATH: "C:\\cibw"
           CIBW_SKIP: pp38-*
@@ -218,10 +299,13 @@ jobs:
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: dist-windows-${{ matrix.cibw_arch }}
+          name: dist-windows-${{ matrix.cibw_arch }}${{ matrix.group }}
           path: ./wheelhouse/*.whl
 
+      # Seal: disabled -- each arch leg uploads a different fribidi.dll under the
+      # same file name, which the sealed build cannot harvest; not a PyPI dist.
       - name: Upload fribidi.dll
+        if: false
         uses: actions/upload-artifact@v4
         with:
           name: fribidi-windows-${{ matrix.cibw_arch }}
@@ -229,13 +313,14 @@ jobs:
 
   sdist:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
 
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.x"
+        python-version: "3.12"
         cache: pip
         cache-dependency-path: "Makefile"
 
@@ -247,7 +332,9 @@ jobs:
         path: dist/*.tar.gz
 
   pypi-publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
+    # Seal: disabled on the sealing fork (PyPI Trusted Publishing).
+    if: false
+    timeout-minutes: 10
     needs: [build-1-QEMU-emulated-wheels, build-2-native-wheels, windows, sdist]
     runs-on: ubuntu-latest
     name: Upload release to PyPI

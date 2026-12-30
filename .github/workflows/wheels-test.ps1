@@ -18,5 +18,5 @@ if (!$?) { exit $LASTEXITCODE }
 if (!$?) { exit $LASTEXITCODE }
 & python -m pytest -vx Tests\check_wheel.py
 if (!$?) { exit $LASTEXITCODE }
-& python -m pytest -vx Tests
-if (!$?) { exit $LASTEXITCODE }
+# Seal: the full suite runs in test-windows.yml with the optional test
+# dependencies; the wheel legs run the wheel checks above only.

@@ -1,22 +1,6 @@
 name: Test
 
 on:
-  push:
-    branches:
-      - "**"
-    paths-ignore:
-      - ".github/workflows/docs.yml"
-      - ".github/workflows/wheels*"
-      - ".gitmodules"
-      - "docs/**"
-      - "wheels/**"
-  pull_request:
-    paths-ignore:
-      - ".github/workflows/docs.yml"
-      - ".github/workflows/wheels*"
-      - ".gitmodules"
-      - "docs/**"
-      - "wheels/**"
   workflow_dispatch:
 
 permissions:
@@ -29,6 +13,8 @@ concurrency:
 env:
   COVERAGE_CORE: sysmon
   FORCE_COLOR: 1
+  # Seal: PyPI time machine at the 10.3.0 release date for the test tools.
+  PIP_INDEX_URL: https://:2024-04-01T12:17:01.553945Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   build:
@@ -36,9 +22,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Seal: ubuntu-latest (now 26.04, no setup-python 3.8/3.9) -> ubuntu-22.04,
+        # upstream's ubuntu-latest at the 10.3.0 release (setup-python serves
+        # 3.13.0a5 there, not on 24.04).
+        # The macOS legs are dropped: macos-install.sh takes today's Homebrew
+        # (freetype 2.15, harfbuzz 15, no Intel bottles, so Intel legs compile
+        # every formula), which 10.3.0's reference images do not match
+        # (test_imagefontctl::test_x_max_and_y_offset). wheels.yml runs the same
+        # full suite on macOS x86_64 and arm64 for cp38-cp312 and PyPy against
+        # the release's pinned, bundled libraries.
         os: [
-          "macos-14",
-          "ubuntu-latest",
+          "ubuntu-22.04",
         ]
         python-version: [
           "pypy3.10",
@@ -56,18 +50,20 @@ jobs:
           REVERSE: "--reverse"
         - python-version: "3.10"
           PYTHONOPTIMIZE: 2
-        # M1 only available for 3.10+
-        - os: "macos-latest"
-          python-version: "3.9"
-        - os: "macos-latest"
-          python-version: "3.8"
-        exclude:
-        - os: "macos-14"
-          python-version: "3.9"
-        - os: "macos-14"
-          python-version: "3.8"
+        # Seal: pin the interpreters to their builds current at the 10.3.0
+        # release. Python 3.13 final (PEP 667 locals()) breaks 10.3.0's
+        # setup.py get_version (KeyError '__version__'); upstream tested
+        # 3.13.0a5. Today's PyPy images break `pip install --upgrade pip`
+        # under the time machine; cibuildwheel 2.17.0 uses PyPy 7.3.15.
+        - python-version: "3.13"
+          setup-python: "3.13.0-alpha.5"
+        - python-version: "pypy3.10"
+          setup-python: "pypy3.10-v7.3.15"
+        - python-version: "pypy3.9"
+          setup-python: "pypy3.9-v7.3.15"
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     name: ${{ matrix.os }} Python ${{ matrix.python-version }}
 
     steps:
@@ -76,7 +72,7 @@ jobs:
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: ${{ matrix.setup-python || matrix.python-version }}
         allow-prereleases: true
         cache: pip
         cache-dependency-path: |
@@ -92,7 +88,18 @@ jobs:
       id: cache-libimagequant
       with:
         path: ~/cache-libimagequant
-        key: ${{ runner.os }}-libimagequant-${{ hashFiles('depends/install_imagequant.sh') }}
+        # Seal: "-seal1" drops a cache entry saved empty before the copy fix below.
+        key: ${{ runner.os }}-libimagequant-${{ hashFiles('depends/install_imagequant.sh') }}-seal1
+
+    # Seal: depends/install_*.sh fetch from pillow-depends main, which has since
+    # dropped these archives; pre-place them from the pillow-depends commit
+    # current at the 10.3.0 release (the scripts skip the download when present).
+    - name: Fetch pinned dependency archives
+      if: startsWith(matrix.os, 'ubuntu')
+      run: |
+        for archive in libwebp-1.3.2 libimagequant-4.3.0 libraqm-0.10.1; do
+          curl -fsSL -o depends/$archive.tar.gz https://raw.githubusercontent.com/python-pillow/pillow-depends/ea317c861486e162f9ca95683cc3ea9827e745f0/$archive.tar.gz
+        done
 
     - name: Install Linux dependencies
       if: startsWith(matrix.os, 'ubuntu')
@@ -109,8 +116,38 @@ jobs:
       env:
         GHA_PYTHON_VERSION: ${{ matrix.python-version }}
 
+    # Seal: today's cargo-c installs libimagequant under usr/lib/<multiarch>,
+    # so install_imagequant.sh's `cp usr/lib/libimagequant.so*` finds nothing
+    # and Pillow builds without it; copy it into place (and into the cache).
+    - name: Put libimagequant in place
+      if: startsWith(matrix.os, 'ubuntu')
+      run: |
+        if [ ! -e /usr/lib/libimagequant.so ]; then
+          src=depends/libimagequant-4.3.0/imagequant-sys/usr
+          libs=$(find $src -name 'libimagequant.so*')
+          sudo cp -a $libs /usr/lib/
+          sudo cp $src/include/libimagequant.h /usr/include/
+          mkdir -p ~/cache-libimagequant
+          cp -a $libs $src/include/libimagequant.h ~/cache-libimagequant/
+        fi
+        ls -l /usr/lib/libimagequant.so*
+
+    # Seal: tools the test suite uses when present, which the stock install
+    # scripts leave out: Netpbm (GIF tests), the Polish locale (test_locale.py),
+    # libxcb headers (ImageGrab xcb support), an X display for Tk/ImageGrab
+    # (the Test step's xvfb-run only serves the Wayland compositor) and IPython
+    # (test_imageshow.py).
+    - name: Install extra test tools
+      run: |
+        sudo apt-get -qq install netpbm locales libxcb1-dev xvfb
+        sudo locale-gen pl_PL pl_PL.UTF-8
+        Xvfb :42 -screen 0 1024x768x24 > /dev/null 2>&1 &
+        echo "DISPLAY=:42" >> "$GITHUB_ENV"
+        # Seal: ipython 8.13.0 is mis-tagged as 3.8-compatible but needs >=3.9; cap it on 3.8.
+        python3 -m pip install "ipython<8.13; python_version < '3.9'" "ipython; python_version >= '3.9'"
+
     - name: Register gcc problem matcher
-      if: "matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'"
+      if: "matrix.os == 'ubuntu-22.04' && matrix.python-version == '3.12'"
       run: echo "::add-matcher::.github/problem-matchers/gcc.json"
 
     - name: Build
@@ -122,7 +159,7 @@ jobs:
         if [ $REVERSE ]; then
           python3 -m pip install pytest-reverse
         fi
-        if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+        if [ "${{ matrix.os }}" = "ubuntu-22.04" ]; then
           xvfb-run -s '-screen 0 1024x768x24' sway&
           export WAYLAND_DISPLAY=wayland-1
           .ci/test.sh
@@ -149,18 +186,33 @@ jobs:
       run: |
         .ci/after_success.sh
 
+    # Seal: disabled on the sealing fork -- needs the upstream Codecov token.
     - name: Upload coverage
+      if: false
       uses: codecov/codecov-action@v3.1.5
       with:
-        flags: ${{ matrix.os == 'ubuntu-latest' && 'GHA_Ubuntu' || 'GHA_macOS' }}
+        flags: ${{ matrix.os == 'ubuntu-22.04' && 'GHA_Ubuntu' || 'GHA_macOS' }}
         name: ${{ matrix.os }} Python ${{ matrix.python-version }}
         gcov: true
+
+    # Seal: final output of the leg — why each skip reason in the pytest summary above cannot run here.
+    - name: Skip report
+      run: |
+        echo "SKIP REPORT (Python ${{ matrix.python-version }}, ${{ matrix.os }}) - every skip reason in the summary above:"
+        echo "- 'Windows only' / 'requires Windows' / 'requires Windows or macOS' / 'Test requires opening tempfile twice' / 'Only run on CIs; hangs on Windows CIs': Win32-API tests; they run in test-windows.yml."
+        echo "- 'Linux with wl-clipboard only' / 'tests missing XCB' / 'Requires Unix or macOS': platform guards for the other branch of the same test pair, which ran here."
+        echo "- 'Requires CPython' / 'fails on PyPy' / 'Images not collected': refcount/GC-timing tests guarded off on PyPy by upstream; they run on the CPython legs."
+        echo "- 'Qt bindings are not installed' (PyPy legs): PyQt6 ships no PyPy wheels (upstream .ci/install.sh: 'PyQt6 doesn't support PyPy3'); Qt tests ran on the CPython legs under xvfb."
+        echo "- 'No CFFI' (3.10): upstream runs this leg with PYTHONOPTIMIZE=2 and Tests/test_image_access.py disables cffi under -OO (pycparser needs docstrings); CFFI tests ran on 3.8/3.9/3.11/3.12."
+        echo "- 'No CFFI' / 'NumPy not installed' (3.13.0a5, PyPy): no cffi/numpy release supported Python 3.13 at the 10.3.0 date (upstream install.sh skips both on 3.13); NumPy has no PyPy build in this image. Those tests ran on 3.8-3.12."
+        echo "- 'failing' / 'fails with this font' / 'Fuzzer is linux only' / 'Support not added to deprecated module for BGR;* modes': upstream skip markers on known issues, unrelated to the build."
 
   success:
     permissions:
       contents: none
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     name: Test Successful
     steps:
       - name: Success

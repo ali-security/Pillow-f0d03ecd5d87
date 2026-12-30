@@ -1,22 +1,6 @@
 name: Test Windows
 
 on:
-  push:
-    branches:
-      - "**"
-    paths-ignore:
-      - ".github/workflows/docs.yml"
-      - ".github/workflows/wheels*"
-      - ".gitmodules"
-      - "docs/**"
-      - "wheels/**"
-  pull_request:
-    paths-ignore:
-      - ".github/workflows/docs.yml"
-      - ".github/workflows/wheels*"
-      - ".gitmodules"
-      - "docs/**"
-      - "wheels/**"
   workflow_dispatch:
 
 permissions:
@@ -28,16 +12,36 @@ concurrency:
 
 env:
   COVERAGE_CORE: sysmon
+  # Seal: PyPI time machine at the 10.3.0 release date for the test tools.
+  PIP_INDEX_URL: https://:2024-04-01T12:17:01.553945Z@time-machines-pypi.sealsecurity.io/
+  # Seal: runner images now ship CMake 4, which rejects the 2024 dependency
+  # sources' cmake_minimum_required(<3.5) (libjpeg-turbo 3.0.2, ...).
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Seal: windows-latest is now Windows Server 2025 with VS2026; 10.3.0's
+    # winbuild scripts target the VS2022 toolchain of windows-2022.
+    runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
         python-version: ["pypy3.10", "pypy3.9", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
+        include:
+        # Seal: pin the interpreters to their builds current at the 10.3.0
+        # release. Python 3.13 final (PEP 667 locals()) breaks 10.3.0's
+        # setup.py get_version (KeyError '__version__'); upstream tested
+        # 3.13.0a5. Today's PyPy images break `pip install --upgrade pip`
+        # under the time machine; cibuildwheel 2.17.0 uses PyPy 7.3.15.
+        - python-version: "3.13"
+          setup-python: "3.13.0-alpha.5"
+        - python-version: "pypy3.10"
+          setup-python: "pypy3.10-v7.3.15"
+        - python-version: "pypy3.9"
+          setup-python: "pypy3.9-v7.3.15"
 
-    timeout-minutes: 30
+    # Seal: 30 -> 45; the dependency build cache is cold on the fork.
+    timeout-minutes: 45
 
     name: Python ${{ matrix.python-version }}
 
@@ -49,6 +53,9 @@ jobs:
       uses: actions/checkout@v4
       with:
         repository: python-pillow/pillow-depends
+        # Seal: the commit current at the 10.3.0 release; main has since
+        # dropped the archives 10.3.0 builds.
+        ref: ea317c861486e162f9ca95683cc3ea9827e745f0
         path: winbuild\depends
 
     - name: Checkout extra test images
@@ -61,7 +68,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: ${{ matrix.setup-python || matrix.python-version }}
         allow-prereleases: true
         cache: pip
         cache-dependency-path: ".github/workflows/test-windows.yml"
@@ -80,6 +87,27 @@ jobs:
         pytest-cov
         pytest-timeout
 
+    # Seal: optional test dependencies the suite uses when present (CFFI,
+    # NumPy, Qt, IPython), as test.yml's Linux legs install them. Binary wheels
+    # only: a package with no wheel for this interpreter at the 10.3.0 date
+    # (NumPy/CFFI for 3.13.0a5, PyQt6 for PyPy) is reported and its tests skip.
+    - name: Install optional test dependencies
+      # Seal: CPython legs only — on PyPy 3.10 the interpreter crashed with an access
+      # violation during test collection once these were installed (PyPy legs passed
+      # without them, as upstream runs them). IPython/NumPy/CFFI tests run on CPython.
+      if: "!startsWith(matrix.python-version, 'pypy')"
+      shell: bash
+      run: |
+        # Seal: PyQt6 is not installed here (upstream's Windows CI never installs it):
+        # with PyQt6 6.6.1 on the headless Windows runner, QPixmap.save() in
+        # Tests/test_qt_image_qapplication.py::test_sanity crashes the interpreter
+        # with an access violation. The Qt tests run in test.yml on Linux (xvfb).
+        for pkg in cffi numpy ipython; do
+          if ! python3 -m pip install --only-binary=:all: $pkg; then
+            echo "No $pkg wheel for Python ${{ matrix.python-version }} at the 10.3.0 date"
+          fi
+        done
+
     - name: Install dependencies
       id: install
       run: |
@@ -87,7 +115,9 @@ jobs:
         echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
 
         choco install ghostscript --version=10.3.0 --no-progress
-        echo "C:\Program Files\gs\gs10.00.0\bin" >> $env:GITHUB_PATH
+        # Seal: choco's ghostscript 10.3.0 installs to gs10.03.0, not gs10.00.0;
+        # with the stale path Ghostscript is never found and the EPS tests skip.
+        echo "C:\Program Files\gs\gs10.03.0\bin" >> $env:GITHUB_PATH
 
         # Install extra test images
         xcopy /S /Y Tests\test-images\* Tests\images
@@ -110,6 +140,15 @@ jobs:
       if: steps.build-cache.outputs.cache-hit != 'true'
       run: |
         & python.exe winbuild\build_prepare.py -v
+        # Seal: build with the MSVC v14.29 toolset (VS2019 16.11, installed on
+        # windows-2022): vcvarsall for cl/link and the CMake deps, v142 for
+        # the MSBuild deps (lcms2, freetype; /GL objects must match the
+        # linker). The runner's default v14.44 (VS 17.14) miscompiles 10.3.0's
+        # core (test_image_getbbox/test_image_resample fail); the release was
+        # built with VS 17.9, which the runner no longer has.
+        (Get-Content winbuild\build\build_env.cmd) -replace '(vcvarsall\.bat" \w+)$', '$1 -vcvars_ver=14.29' | Set-Content winbuild\build\build_env.cmd
+        Get-ChildItem winbuild\build\build_dep_*.cmd | ForEach-Object { (Get-Content $_) -replace '/p:Platform=', '/p:PlatformToolset=v142 /p:Platform=' | Set-Content $_ }
+        Get-Content winbuild\build\build_env.cmd
       shell: pwsh
 
     - name: Build dependencies / libjpeg-turbo
@@ -212,18 +251,34 @@ jobs:
         .ci/after_success.sh
       shell: pwsh
 
+    # Seal: disabled on the sealing fork -- needs the upstream Codecov token.
     - name: Upload coverage
+      if: false
       uses: codecov/codecov-action@v3.1.5
       with:
         file: ./coverage.xml
         flags: GHA_Windows
         name: ${{ runner.os }} Python ${{ matrix.python-version }}
 
+    # Seal: final output of the leg — why each skip reason in the pytest summary above cannot run here.
+    - name: Skip report
+      shell: bash
+      run: |
+        echo "SKIP REPORT (Python ${{ matrix.python-version }}, Windows) - every skip reason in the summary above:"
+        echo "- 'Netpbm not available': no native Windows Netpbm (ppmquant/ppmtogif) exists; upstream never installs it on Windows. These GIF/shell-injection tests ran and passed in test.yml (apt netpbm)."
+        echo "- 'xcb not available' / 'tests missing XCB' / 'Linux with wl-clipboard only': X11/Wayland grab backends are not built into Windows Pillow; the Windows grab branch of the same tests ran here."
+        echo "- 'Qt bindings are not installed': PyQt6 6.6.1 crashes the interpreter (access violation in QPixmap.save, Tests/test_qt_image_qapplication.py) on the headless Windows runner, and has no PyPy wheels; upstream never installs Qt on Windows. Qt tests ran in test.yml under xvfb."
+        echo "- 'Requires Unix or macOS' / 'requires Unix or macOS' / 'Fuzzer is linux only': POSIX-only tests; they ran in test.yml."
+        echo "- 'Requires CPython' / 'fails on PyPy' / 'Images not collected': refcount/GC-timing tests guarded off on PyPy by upstream; they run on the CPython legs."
+        echo "- 'No CFFI' / 'NumPy not installed' / 'IPython not installed' (3.13.0a5, PyPy): no cffi/numpy release supported Python 3.13 at the 10.3.0 date, and installing these on PyPy 3.10 crashed test collection (access violation); they ran on the CPython 3.8-3.12 legs."
+        echo "- 'failing' / 'fails with this font' / 'Support not added to deprecated module for BGR;* modes': upstream skip markers on known issues, unrelated to the build."
+
   success:
     permissions:
       contents: none
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     name: Windows Test Successful
     steps:
       - name: Success

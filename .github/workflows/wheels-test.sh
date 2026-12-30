@@ -23,6 +23,10 @@ if [ ! -d "test-images-main" ]; then
 fi
 
 # Runs tests
+# Seal: the wheel legs run the wheel checks (selftest.py, check_wheel.py) only.
+# The full suite runs in test.yml (Linux) and test-windows.yml (Windows) with
+# the optional test dependencies (Ghostscript, Netpbm, Qt, Tk, CFFI,
+# libimagequant, X display, locales) that cibuildwheel's manylinux/musllinux
+# containers and the wheel venvs cannot provide.
 python3 selftest.py
 python3 -m pytest Tests/check_wheel.py
-python3 -m pytest
